@@ -1,0 +1,313 @@
+#!/bin/sh
+# Rewuu Feedback Forms CLI 1.0.0
+# A small POSIX shell helper for the Rewuu customer feedback API.
+# Configure REWUU_API_KEY (and optionally REWUU_API_BASE); no credentials are stored in this image.
+
+set -eu
+
+VERSION="1.0.0"
+DEFAULT_BASE="https://rewuu.com"
+API_PREFIX="/api/rest/v1"
+USER_AGENT="RewuuFeedbackFormsCLI/${VERSION}"
+
+usage() {
+  cat <<'EOF'
+Rewuu Feedback Forms CLI — customer feedback from your terminal.
+
+Usage:
+  rewuu help                                                     Show this help
+  rewuu version                                                  Show the CLI version
+  rewuu conversations [options]                                  List recent conversations
+  rewuu get-conversation <conversation-id>                       Read one conversation
+  rewuu send-event <json-file | - | JSON>                        Send one event to a published form
+
+Options for conversations:
+  --form <id>        Only conversations for this form id (UUID)
+  --limit <n>        Maximum number of conversations to return
+  --cursor <token>   Continue from a previous page's next_cursor
+  --since <time>     Only conversations on or after this time (ISO 8601)
+
+Environment:
+  REWUU_API_KEY      Required. Create a key at
+                     https://rewuu.com/dashboard/settings?section=integrations&view=keys
+  REWUU_API_BASE     Optional. Defaults to https://rewuu.com. Must be an https:// URL.
+
+Examples:
+  rewuu conversations --limit 10
+  rewuu conversations --form 11111111-1111-4111-8111-111111111111 --since 2026-01-01T00:00:00Z
+  rewuu get-conversation 11111111-1111-4111-8111-111111111111
+  rewuu send-event event.json
+  printf '%s' '{"form_id":"11111111-1111-4111-8111-111111111111","type":"order.delivered","details":{}}' | rewuu send-event -
+
+Exit codes: 0 success, 1 request or configuration error, 2 usage error.
+EOF
+}
+
+die() {
+  printf 'rewuu: %s\n' "$*" >&2
+  exit 1
+}
+
+usage_error() {
+  printf 'rewuu: %s\n' "$*" >&2
+  printf "Try 'rewuu help' for usage.\n" >&2
+  exit 2
+}
+
+require_api_key() {
+  API_KEY=${REWUU_API_KEY:-}
+  if [ -z "$API_KEY" ]; then
+    die "REWUU_API_KEY is required. Create an API key at https://rewuu.com/dashboard/settings?section=integrations&view=keys"
+  fi
+  case "$API_KEY" in
+    *[![:graph:]]*) die "REWUU_API_KEY contains invalid characters." ;;
+  esac
+}
+
+resolve_base() {
+  raw=${REWUU_API_BASE:-$DEFAULT_BASE}
+  base=$(printf '%s' "$raw" | sed 's:/*$::')
+  case "$base" in
+    https://*) ;;
+    *) die "REWUU_API_BASE must start with https:// (default https://rewuu.com)." ;;
+  esac
+  rest=${base#https://}
+  authority=${rest%%/*}
+  if [ "$rest" != "$authority" ]; then
+    die "REWUU_API_BASE must not include a path."
+  fi
+  case "$authority" in
+    ''|*@*|*'?'*|*'#'*) die "REWUU_API_BASE must be a plain https:// URL with a host." ;;
+    *[!A-Za-z0-9.:-]*) die "REWUU_API_BASE has an invalid host." ;;
+    *:*:*)
+      die "REWUU_API_BASE has an invalid host."
+      ;;
+    *:*)
+      host=${authority%%:*}
+      port=${authority#*:}
+      [ -n "$host" ] || die "REWUU_API_BASE must include a host."
+      case "$port" in
+        ''|*[!0-9]*) die "REWUU_API_BASE has an invalid port." ;;
+      esac
+      ;;
+  esac
+  API_BASE=$base
+}
+
+need_tools() {
+  command -v curl >/dev/null 2>&1 || die "curl is required but was not found."
+  command -v jq >/dev/null 2>&1 || die "jq is required but was not found."
+}
+
+urlencode() {
+  printf '%s' "$1" | jq -sRr @uri
+}
+
+is_uuid() {
+  printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+}
+
+new_uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+    return
+  fi
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+    return
+  fi
+  hex=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  printf '%s-%s-4%s-a%s-%s\n' \
+    "$(printf '%s' "$hex" | cut -c1-8)" \
+    "$(printf '%s' "$hex" | cut -c9-12)" \
+    "$(printf '%s' "$hex" | cut -c14-16)" \
+    "$(printf '%s' "$hex" | cut -c18-20)" \
+    "$(printf '%s' "$hex" | cut -c21-32)"
+}
+
+# api_request METHOD PATH [BODY] [IDEMPOTENCY_KEY]
+# Prints the JSON response on success; exits non-zero on a network or API error.
+api_request() {
+  method=$1
+  path=$2
+  body=${3-}
+  idem=${4-}
+
+  response_file=$(mktemp "${TMPDIR:-/tmp}/rewuu.XXXXXX") || die "Could not create a temporary file."
+  trap 'rm -f "$response_file"' 0
+
+  url="${API_BASE}${API_PREFIX}${path}"
+
+  set -- --silent --show-error --proto '=https' --proto-redir '=https' \
+    --connect-timeout 10 --max-time 60 \
+    --request "$method" \
+    --output "$response_file" \
+    --write-out '%{http_code}' \
+    --header 'Accept: application/json' \
+    --header "Authorization: Bearer ${API_KEY}" \
+    --header "User-Agent: ${USER_AGENT}"
+
+  if [ -n "$idem" ]; then
+    set -- "$@" --header "Idempotency-Key: ${idem}"
+  fi
+  if [ -n "$body" ]; then
+    set -- "$@" --header 'Content-Type: application/json' --data-binary "$body"
+  fi
+  set -- "$@" "$url"
+
+  status=$(curl "$@") || status=000
+
+  case "$status" in
+    2[0-9][0-9])
+      ;;
+    000)
+      die "Could not reach Rewuu at ${API_BASE}."
+      ;;
+    *)
+      message=$(jq -r '.error.message // empty' "$response_file" 2>/dev/null || true)
+      code=$(jq -r '.error.code // empty' "$response_file" 2>/dev/null || true)
+      if [ -n "$message" ] && [ -n "$code" ]; then
+        die "Rewuu API error (HTTP ${status}, ${code}): ${message}"
+      elif [ -n "$message" ]; then
+        die "Rewuu API error (HTTP ${status}): ${message}"
+      fi
+      die "Rewuu API error: HTTP ${status}."
+      ;;
+  esac
+
+  jq . "$response_file" 2>/dev/null || cat "$response_file"
+}
+
+cmd=${1:-help}
+if [ $# -gt 0 ]; then
+  shift
+fi
+
+case "$cmd" in
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+  version|-v|--version)
+    printf 'rewuu %s\n' "$VERSION"
+    exit 0
+    ;;
+  conversations)
+    form=''
+    limit=''
+    cursor=''
+    since=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --form)
+          [ $# -ge 2 ] && [ -n "$2" ] || usage_error "--form needs a value."
+          form=$2
+          shift 2
+          ;;
+        --limit)
+          [ $# -ge 2 ] && [ -n "$2" ] || usage_error "--limit needs a value."
+          limit=$2
+          shift 2
+          ;;
+        --cursor)
+          [ $# -ge 2 ] && [ -n "$2" ] || usage_error "--cursor needs a value."
+          cursor=$2
+          shift 2
+          ;;
+        --since)
+          [ $# -ge 2 ] && [ -n "$2" ] || usage_error "--since needs a value."
+          since=$2
+          shift 2
+          ;;
+        -h|--help)
+          usage
+          exit 0
+          ;;
+        *)
+          usage_error "Unknown conversations option: $1"
+          ;;
+      esac
+    done
+
+    require_api_key
+    resolve_base
+    need_tools
+
+    if [ -n "$form" ] && ! is_uuid "$form"; then
+      usage_error "--form must be a form UUID."
+    fi
+    if [ -n "$limit" ]; then
+      case "$limit" in
+        ''|*[!0-9]*) usage_error "--limit must be a positive whole number." ;;
+      esac
+      if [ "$limit" -lt 1 ]; then
+        usage_error "--limit must be at least 1."
+      fi
+    fi
+
+    query=''
+    if [ -n "$form" ]; then
+      query="${query}&form_id=$(urlencode "$form")"
+    fi
+    if [ -n "$limit" ]; then
+      query="${query}&limit=$(urlencode "$limit")"
+    fi
+    if [ -n "$cursor" ]; then
+      query="${query}&cursor=$(urlencode "$cursor")"
+    fi
+    if [ -n "$since" ]; then
+      query="${query}&since=$(urlencode "$since")"
+    fi
+
+    if [ -n "$query" ]; then
+      api_request GET "/conversations?${query#&}"
+    else
+      api_request GET "/conversations"
+    fi
+    ;;
+  get-conversation)
+    [ $# -eq 1 ] || usage_error "get-conversation needs exactly one conversation id."
+    [ -n "$1" ] || usage_error "The conversation id is empty."
+    if ! is_uuid "$1"; then
+      usage_error "The conversation id must be a UUID."
+    fi
+    conv_id=$1
+    require_api_key
+    resolve_base
+    need_tools
+    api_request GET "/conversations/$(urlencode "$conv_id")"
+    ;;
+  send-event)
+    [ $# -eq 1 ] || usage_error "send-event needs one argument: a JSON file, - for stdin, or a JSON object."
+    require_api_key
+    resolve_base
+    need_tools
+
+    source_arg=$1
+    if [ "$source_arg" = "-" ]; then
+      payload=$(cat)
+    elif [ -f "$source_arg" ]; then
+      payload=$(cat "$source_arg")
+    else
+      payload=$source_arg
+    fi
+    if [ -z "$payload" ]; then
+      usage_error "The event JSON is empty."
+    fi
+
+    if ! printf '%s' "$payload" | jq -e '
+      type == "object"
+      and (.form_id | type == "string" and test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+      and (.type | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$"))
+      and has("details")
+      and (.details | type == "string" or type == "object")
+    ' >/dev/null 2>&1; then
+      usage_error 'The event must be a JSON object with a UUID "form_id", a "type" and "details".'
+    fi
+
+    api_request POST "/events" "$payload" "$(new_uuid)"
+    ;;
+  *)
+    usage_error "Unknown command: ${cmd}"
+    ;;
+esac
